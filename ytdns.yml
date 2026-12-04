@@ -1,0 +1,100 @@
+# YouTube TV + in-app Private DNS (NextDNS) patch.
+# Input : base.apk in repo root (+ the other split apks, e.g. config.armeabi_v7a.apk, if you have them)
+# Output: out/ytdns/merged/YouTubeTV-DNS.apk   (single apk, native libs merged in)
+#         out/ytdns/splits/*.apk               (patched base + original splits, all re-signed)
+name: ytdns
+on:
+  workflow_dispatch:
+    inputs:
+      dns:
+        description: "DNS hostname prefilled in the first-launch dialog"
+        required: false
+        default: "c67df3.dns.nextdns.io"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Build, patch, sign
+        env:
+          DNS: ${{ inputs.dns }}
+        run: |
+          set -euo pipefail
+          [[ "${DNS:-}" =~ ^[A-Za-z0-9.-]*$ ]] || { echo "bad dns value"; exit 1; }
+          test -f base.apk || { echo "base.apk missing"; exit 1; }
+
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          BT=$(ls -d "$SDK"/build-tools/[0-9]*/ | sort -V | tail -1); BT=${BT%/}
+          PLAT=$(ls -d "$SDK"/platforms/android-[0-9]*/ | sort -V | tail -1); PLAT=${PLAT%/}
+          AJAR="$PLAT/android.jar"
+          echo "build-tools=$BT platform=$PLAT"
+          test -f "$AJAR"; test -x "$BT/d8"; test -x "$BT/apksigner"; test -x "$BT/zipalign"
+
+          rm -rf build; mkdir -p build/src/com/wisdom/tv/dns build/stub/androidx/core/app build/cls build/stubcls build/dex
+          cp WisdomDnsCompFactory.java build/src/com/wisdom/tv/dns/
+          sed -i "s|@@DEFAULT_DNS@@|${DNS}|" build/src/com/wisdom/tv/dns/WisdomDnsCompFactory.java
+
+          # compile-only stub of the class that lives inside YouTube's own dex
+          cat > build/stub/androidx/core/app/CoreComponentFactory.java <<'JAVA'
+          package androidx.core.app;
+          import android.app.*;
+          import android.content.*;
+          public class CoreComponentFactory extends AppComponentFactory {
+            public final Application instantiateApplication(ClassLoader c, String n) throws InstantiationException, IllegalAccessException, ClassNotFoundException { return null; }
+            public final Activity instantiateActivity(ClassLoader c, String n, Intent i) throws InstantiationException, IllegalAccessException, ClassNotFoundException { return null; }
+            public final BroadcastReceiver instantiateReceiver(ClassLoader c, String n, Intent i) throws InstantiationException, IllegalAccessException, ClassNotFoundException { return null; }
+            public final Service instantiateService(ClassLoader c, String n, Intent i) throws InstantiationException, IllegalAccessException, ClassNotFoundException { return null; }
+            public final ContentProvider instantiateProvider(ClassLoader c, String n) throws InstantiationException, IllegalAccessException, ClassNotFoundException { return null; }
+          }
+          JAVA
+
+          javac -nowarn -source 8 -target 8 -bootclasspath "$AJAR" -d build/stubcls build/stub/androidx/core/app/CoreComponentFactory.java
+          javac -nowarn -source 8 -target 8 -bootclasspath "$AJAR" -classpath build/stubcls -d build/cls build/src/com/wisdom/tv/dns/*.java
+          "$BT/d8" --release --min-api 24 --lib "$AJAR" --classpath build/stubcls --output build/dex $(find build/cls -name '*.class')
+          test -f build/dex/classes.dex
+
+          OTHERS=()
+          for f in *.apk; do [ "$(basename "$f")" = base.apk ] || OTHERS+=("$f"); done
+          python3 patch.py --base base.apk --dex build/dex/classes.dex --out build/plain.apk
+          python3 patch.py --base base.apk --dex build/dex/classes.dex --out build/merged.apk --merge-libs "${OTHERS[@]}"
+
+          KS=key.jks
+          if [ ! -f "$KS" ]; then
+            keytool -genkeypair -keystore "$KS" -storepass wisdom123 -keypass wisdom123 -alias wisdom \
+              -keyalg RSA -keysize 2048 -validity 36500 -dname "CN=Wisdom TV"
+          fi
+          sign() {  # in out
+            "$BT/zipalign" -p -f 4 "$1" "$1.aligned"
+            "$BT/apksigner" sign --ks "$KS" --ks-pass pass:wisdom123 --key-pass pass:wisdom123 \
+              --min-sdk-version 24 --out "$2" "$1.aligned"
+            "$BT/apksigner" verify "$2"
+          }
+
+          rm -rf out/ytdns; mkdir -p out/ytdns/splits out/ytdns/merged
+          sign build/plain.apk out/ytdns/splits/base.apk
+          for f in "${OTHERS[@]}"; do sign "$f" "out/ytdns/splits/$(basename "$f")"; done
+          sign build/merged.apk out/ytdns/merged/YouTubeTV-DNS.apk
+          ls -la out/ytdns/*
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ytdns
+          path: out/ytdns
+
+      - name: Commit result
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A out/ytdns key.jks
+          git commit -m "ytdns build" || echo "nothing to commit"
+          git push
